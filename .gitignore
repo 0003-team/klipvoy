@@ -1,0 +1,17 @@
+# Rust build artifacts
+/target/
+
+# Local machine-only Cargo config (workaround for paths containing apostrophes)
+/.cargo/config.toml
+
+# Superseded C# prototype folder (not part of the Rust release)
+/prototype/
+
+# Local databases / logs / OS junk
+*.db
+*.db-wal
+*.db-shm
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
