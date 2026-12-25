@@ -20,6 +20,12 @@
 
 > **Beta Notice (`v0.1.0-beta.1`):** Klipvoy is under active early development. Core features work locally on Windows, while **encryption at rest (AES-256-GCM + Windows DPAPI)**, automatic binary icon embedding on MSVC builds, and richer BiDi/RTL shaping are planned for upcoming releases. Please treat it as a beta and avoid storing secrets inside it (known password managers are already excluded by default).
 
+## Screenshots
+
+| Dark Mode | Light Mode |
+| :---: | :---: |
+| ![Klipvoy Dark Mode](assets/preview-dark.jpg) | ![Klipvoy Light Mode](assets/preview-light.jpg) |
+
 ## Why Klipvoy?
 
 - **100% Offline & Zero Telemetry:** No cloud sync, no background update pings, no analytics. Everything stays strictly on your PC inside `%LOCALAPPDATA%\Klipvoy\`.
