@@ -157,6 +157,7 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([840.0, 540.0])
             .with_min_inner_size([680.0, 440.0])
             .with_icon(Arc::new(build_window_icon()))
+            .with_taskbar(false)
             .with_always_on_top()
             .with_decorations(false)
             .with_transparent(true)

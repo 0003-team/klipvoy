@@ -94,6 +94,7 @@ pub struct AmberClipApp {
     new_excluded_app: String,
     storage_bytes: u64,
 
+    #[allow(dead_code)]
     hwnd_raw: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
     hide_pending: Arc<AtomicBool>,
