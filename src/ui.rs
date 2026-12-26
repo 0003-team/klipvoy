@@ -15,8 +15,8 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 
 use crate::clipboard::{
-    capture_foreground_hwnd, release_stuck_modifiers, restore_foreground_hwnd, send_ctrl_v,
-    write_image_from_path, write_text,
+    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_from_path,
+    write_text,
 };
 use crate::config::{
     is_launch_at_startup_enabled, set_launch_at_startup, windows_prefers_dark_mode, AppConfig,
@@ -94,13 +94,13 @@ pub struct AmberClipApp {
     new_excluded_app: String,
     storage_bytes: u64,
 
-    #[allow(dead_code)]
     hwnd_raw: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
     hide_pending: Arc<AtomicBool>,
     focus_search_pending: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
     previous_hwnd: Arc<AtomicIsize>,
+    saved_pos: Arc<Mutex<Option<(i32, i32)>>>,
     was_focused: bool,
     shown_at: Arc<Mutex<Instant>>,
     last_theme_check: Option<Instant>,
@@ -136,6 +136,7 @@ impl AmberClipApp {
         let refresh_pending = Arc::new(AtomicBool::new(false));
         let previous_hwnd = Arc::new(AtomicIsize::new(0));
         let hide_pending = Arc::new(AtomicBool::new(false));
+        let saved_pos = Arc::new(Mutex::new(None));
         let shown_at = Arc::new(Mutex::new(Instant::now()));
 
         // Dedicated background controller thread: calls Win32 ShowWindow/SetForegroundWindow
@@ -144,6 +145,7 @@ impl AmberClipApp {
         let ctrl_hwnd = Arc::clone(&hwnd_raw);
         let ctrl_visible = Arc::clone(&visible);
         let ctrl_hide_pending = Arc::clone(&hide_pending);
+        let ctrl_saved_pos = Arc::clone(&saved_pos);
         let ctrl_focus = Arc::clone(&focus_search_pending);
         let ctrl_refresh = Arc::clone(&refresh_pending);
         let ctrl_prev = Arc::clone(&previous_hwnd);
@@ -174,10 +176,9 @@ impl AmberClipApp {
                     if let Ok(mut t) = ctrl_shown_at.lock() {
                         *t = Instant::now();
                     }
-                    // Release Alt/Ctrl/Shift from the hotkey BEFORE changing focus so Windows
-                    // doesn't drop WM_SYSKEYUP and lock up scrolling afterwards.
-                    release_stuck_modifiers(true);
-                    native_show_and_focus_window(hwnd_val);
+                    // Show & focus via Win32 (works even when winit's update() is suspended)
+                    let pos = ctrl_saved_pos.lock().ok().and_then(|g| *g);
+                    native_show_and_focus_window(hwnd_val, pos);
                     ctrl_ctx.request_repaint();
                 }
             };
@@ -269,6 +270,7 @@ impl AmberClipApp {
             focus_search_pending,
             refresh_pending,
             previous_hwnd,
+            saved_pos,
             was_focused: false,
             shown_at,
             last_theme_check: None,
@@ -293,11 +295,29 @@ impl AmberClipApp {
         self.last_filter = self.filter;
     }
 
-    fn hide_popup(&mut self, ctx: &egui::Context) {
+    fn hide_popup(&mut self, ctx: &egui::Context, restore_focus: bool) {
         self.visible.store(false, Ordering::SeqCst);
-        release_stuck_modifiers(false);
+        let hwnd_val = self.hwnd_raw.load(Ordering::SeqCst);
+        let prev = self.previous_hwnd.load(Ordering::SeqCst);
+        // Save current on-screen position before moving the hidden HWND off-screen
+        if let Some(pos) = native_get_window_pos(hwnd_val) {
+            if pos.0 > -10000 && pos.1 > -10000 {
+                if let Ok(mut g) = self.saved_pos.lock() {
+                    *g = Some(pos);
+                }
+            }
+        }
+        // Release capture, drop topmost, mark WS_EX_TRANSPARENT, move off-screen, and hide
+        // so Windows can NEVER route WM_MOUSEWHEEL to a hidden Klipvoy ghost surface.
+        native_cleanup_on_hide(hwnd_val);
         // Tell winit directly so it enters idle wait (0% CPU) instead of spinning on a hidden HWND.
+        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+            egui::WindowLevel::Normal,
+        ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        if restore_focus && prev != 0 && prev != hwnd_val {
+            restore_foreground_hwnd(prev);
+        }
     }
 
     fn copy_only_selected(&mut self) {
@@ -321,7 +341,7 @@ impl AmberClipApp {
         }
 
         let target_hwnd = self.previous_hwnd.load(Ordering::SeqCst);
-        self.hide_popup(ctx);
+        self.hide_popup(ctx, false);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(60));
             restore_foreground_hwnd(target_hwnd);
@@ -518,7 +538,7 @@ impl AmberClipApp {
                             .on_hover_text("Hide to tray (Esc)")
                             .clicked()
                         {
-                            self.hide_popup(ctx);
+                            self.hide_popup(ctx, true);
                         }
 
                         ui.add_space(4.0);
@@ -1738,7 +1758,7 @@ impl eframe::App for AmberClipApp {
 
         if self.hide_pending.swap(false, Ordering::SeqCst) {
             self.was_focused = false;
-            self.hide_popup(ctx);
+            self.hide_popup(ctx, true);
             return;
         }
 
@@ -1761,7 +1781,7 @@ impl eframe::App for AmberClipApp {
             && elapsed_since_show > Duration::from_millis(250)
         {
             self.was_focused = false;
-            self.hide_popup(ctx);
+            self.hide_popup(ctx, false);
             return;
         }
         self.was_focused = is_focused;
@@ -1795,7 +1815,7 @@ impl eframe::App for AmberClipApp {
         }
 
         if should_hide {
-            self.hide_popup(ctx);
+            self.hide_popup(ctx, true);
             return;
         }
         if should_pin {
@@ -2106,26 +2126,117 @@ fn extract_win32_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
 }
 
 #[cfg(windows)]
-fn native_show_and_focus_window(hwnd_raw: isize) {
+fn native_get_window_pos(hwnd_raw: isize) -> Option<(i32, i32)> {
+    if hwnd_raw == 0 {
+        return None;
+    }
+    unsafe {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let hwnd = HWND(hwnd_raw as *mut _);
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_ok() {
+            Some((rect.left, rect.top))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn native_get_window_pos(_hwnd_raw: isize) -> Option<(i32, i32)> {
+    None
+}
+
+#[cfg(windows)]
+fn native_show_and_focus_window(hwnd_raw: isize, saved_pos: Option<(i32, i32)>) {
     if hwnd_raw == 0 {
         return;
     }
     unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
+            GetWindowLongW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
+            GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+            SW_RESTORE, SW_SHOW, WS_EX_TRANSPARENT,
         };
         let hwnd = HWND(hwnd_raw as *mut _);
+        // Remove click-through flag added when hiding
+        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if (ex & WS_EX_TRANSPARENT.0 as i32) != 0 {
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as i32));
+        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+        if let Some((x, y)) = saved_pos {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                x,
+                y,
+                0,
+                0,
+                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+        } else {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
+            );
+        }
         let _ = SetForegroundWindow(hwnd);
     }
 }
 
 #[cfg(not(windows))]
-fn native_show_and_focus_window(_hwnd_raw: isize) {}
+fn native_show_and_focus_window(_hwnd_raw: isize, _saved_pos: Option<(i32, i32)>) {}
+
+#[cfg(windows)]
+fn native_cleanup_on_hide(hwnd_raw: isize) {
+    unsafe {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM,
+            HWND_NOTOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
+            WS_EX_TRANSPARENT,
+        };
+        let _ = ReleaseCapture();
+        if hwnd_raw != 0 {
+            let hwnd = HWND(hwnd_raw as *mut _);
+            // Make window completely transparent to hit-testing / mouse wheel while hidden
+            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
+            SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT.0 as i32));
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_NOTOPMOST,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_BOTTOM,
+                -32000,
+                -32000,
+                0,
+                0,
+                SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn native_cleanup_on_hide(_hwnd_raw: isize) {}
 
 #[allow(dead_code)]
 #[cfg(windows)]
