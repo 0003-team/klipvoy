@@ -229,3 +229,60 @@ pub fn restore_foreground_hwnd(hwnd_raw: isize) {
 
 #[cfg(not(windows))]
 pub fn restore_foreground_hwnd(_hwnd_raw: isize) {}
+
+/// Wait briefly for modifier keys (Alt/Ctrl/Shift) from a global hotkey to be released,
+/// and clear any logically stuck Alt/Ctrl state so Windows scrolling never locks up.
+#[cfg(windows)]
+pub fn release_stuck_modifiers(wait_for_physical: bool) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
+        VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+    };
+
+    let keys = [
+        VK_LMENU,
+        VK_RMENU,
+        VK_LCONTROL,
+        VK_RCONTROL,
+        VK_LSHIFT,
+        VK_RSHIFT,
+    ];
+
+    unsafe {
+        if wait_for_physical {
+            for _ in 0..12 {
+                let any_down = keys
+                    .iter()
+                    .any(|vk| (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0);
+                if !any_down {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        let mut inputs = Vec::new();
+        for vk in keys {
+            if (GetAsyncKeyState(vk.0 as i32) as u16) & 0x8000 != 0 {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wVk: vk,
+                            wScan: 0,
+                            dwFlags: KEYEVENTF_KEYUP,
+                            time: 0,
+                            dwExtraInfo: 0,
+                        },
+                    },
+                });
+            }
+        }
+        if !inputs.is_empty() {
+            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub fn release_stuck_modifiers(_wait_for_physical: bool) {}

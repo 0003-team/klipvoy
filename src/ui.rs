@@ -15,8 +15,8 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 
 use crate::clipboard::{
-    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_from_path,
-    write_text,
+    capture_foreground_hwnd, release_stuck_modifiers, restore_foreground_hwnd, send_ctrl_v,
+    write_image_from_path, write_text,
 };
 use crate::config::{
     is_launch_at_startup_enabled, set_launch_at_startup, windows_prefers_dark_mode, AppConfig,
@@ -174,6 +174,9 @@ impl AmberClipApp {
                     if let Ok(mut t) = ctrl_shown_at.lock() {
                         *t = Instant::now();
                     }
+                    // Release Alt/Ctrl/Shift from the hotkey BEFORE changing focus so Windows
+                    // doesn't drop WM_SYSKEYUP and lock up scrolling afterwards.
+                    release_stuck_modifiers(true);
                     native_show_and_focus_window(hwnd_val);
                     ctrl_ctx.request_repaint();
                 }
@@ -292,6 +295,7 @@ impl AmberClipApp {
 
     fn hide_popup(&mut self, ctx: &egui::Context) {
         self.visible.store(false, Ordering::SeqCst);
+        release_stuck_modifiers(false);
         // Tell winit directly so it enters idle wait (0% CPU) instead of spinning on a hidden HWND.
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
