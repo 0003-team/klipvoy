@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,8 +15,7 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 
 use crate::clipboard::{
-    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_from_path,
-    write_text,
+    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_bytes, write_text,
 };
 use crate::config::{
     is_launch_at_startup_enabled, set_launch_at_startup, windows_prefers_dark_mode, AppConfig,
@@ -63,6 +62,9 @@ pub struct TrayMenuIds {
     pub quit_id: String,
 }
 
+const MAX_THUMBS: usize = 24;
+const MAX_PREVIEWS: usize = 4;
+
 pub struct AmberClipApp {
     storage: Arc<Mutex<Storage>>,
     paths: AppPaths,
@@ -86,7 +88,9 @@ pub struct AmberClipApp {
     selected_idx: usize,
     total_count: usize,
     thumbs: HashMap<i64, TextureHandle>,
+    thumb_order: VecDeque<i64>,
     previews: HashMap<i64, (TextureHandle, Vec2)>,
+    preview_order: VecDeque<i64>,
     logo_tex: Option<TextureHandle>,
     show_settings: bool,
     recording_hotkey: bool,
@@ -257,7 +261,9 @@ impl AmberClipApp {
             selected_idx: 0,
             total_count: 0,
             thumbs: HashMap::new(),
+            thumb_order: VecDeque::new(),
             previews: HashMap::new(),
+            preview_order: VecDeque::new(),
             logo_tex,
             show_settings: false,
             recording_hotkey: false,
@@ -361,7 +367,13 @@ impl AmberClipApp {
             }
             ClipKind::Image => {
                 if let Some(path) = entry.image_path.as_deref() {
-                    write_image_from_path(path, &self.ignore_next_clipboard)
+                    let bytes = self
+                        .storage
+                        .lock()
+                        .ok()
+                        .and_then(|s| s.read_image_bytes(path).ok())
+                        .ok_or_else(|| "Failed to decrypt screenshot".to_string())?;
+                    write_image_bytes(&bytes, &self.ignore_next_clipboard)
                 } else {
                     Ok(())
                 }
@@ -389,7 +401,9 @@ impl AmberClipApp {
             return;
         };
         self.thumbs.remove(&id);
+        self.thumb_order.retain(|x| *x != id);
         self.previews.remove(&id);
+        self.preview_order.retain(|x| *x != id);
         if let Ok(store) = self.storage.lock() {
             let _ = store.delete(id);
         }
@@ -400,7 +414,9 @@ impl AmberClipApp {
     #[allow(dead_code)]
     fn clear_unpinned(&mut self) {
         self.thumbs.clear();
+        self.thumb_order.clear();
         self.previews.clear();
+        self.preview_order.clear();
         if let Ok(store) = self.storage.lock() {
             let _ = store.clear_unpinned();
         }
@@ -427,11 +443,17 @@ impl AmberClipApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
     ) -> Option<TextureHandle> {
-        if let Some(handle) = self.thumbs.get(&entry.id) {
-            return Some(handle.clone());
+        if let Some(handle) = self.thumbs.get(&entry.id).cloned() {
+            touch_lru(&mut self.thumb_order, entry.id);
+            return Some(handle);
         }
         let path: &Path = entry.image_path.as_deref()?;
-        let img = image::open(path).ok()?;
+        let bytes = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.read_image_bytes(path).ok())?;
+        let img = image::load_from_memory(&bytes).ok()?;
         let thumb = img.thumbnail(88, 60).to_rgba8();
         let (w, h) = thumb.dimensions();
         let color_img =
@@ -442,6 +464,12 @@ impl AmberClipApp {
             TextureOptions::LINEAR,
         );
         self.thumbs.insert(entry.id, handle.clone());
+        touch_lru(&mut self.thumb_order, entry.id);
+        while self.thumb_order.len() > MAX_THUMBS {
+            if let Some(old_id) = self.thumb_order.pop_front() {
+                self.thumbs.remove(&old_id);
+            }
+        }
         Some(handle)
     }
 
@@ -450,11 +478,17 @@ impl AmberClipApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
     ) -> Option<(TextureHandle, Vec2)> {
-        if let Some(cached) = self.previews.get(&entry.id) {
-            return Some(cached.clone());
+        if let Some(cached) = self.previews.get(&entry.id).cloned() {
+            touch_lru(&mut self.preview_order, entry.id);
+            return Some(cached);
         }
         let path: &Path = entry.image_path.as_deref()?;
-        let img = image::open(path).ok()?;
+        let bytes = self
+            .storage
+            .lock()
+            .ok()
+            .and_then(|s| s.read_image_bytes(path).ok())?;
+        let img = image::load_from_memory(&bytes).ok()?;
         let scaled = img.thumbnail(720, 480).to_rgba8();
         let (w, h) = scaled.dimensions();
         let color_img =
@@ -466,6 +500,12 @@ impl AmberClipApp {
         );
         let size = Vec2::new(w as f32, h as f32);
         self.previews.insert(entry.id, (handle.clone(), size));
+        touch_lru(&mut self.preview_order, entry.id);
+        while self.preview_order.len() > MAX_PREVIEWS {
+            if let Some(old_id) = self.preview_order.pop_front() {
+                self.previews.remove(&old_id);
+            }
+        }
         Some((handle, size))
     }
 
@@ -1650,7 +1690,7 @@ impl AmberClipApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(
-                                "Klipvoy v0.1.0 makes zero network calls. Checking for updates only opens GitHub in your browser.",
+                                "Klipvoy v1.0.0 makes zero network calls. Checking for updates only opens GitHub in your browser.",
                             )
                             .size(11.5)
                             .color(text_secondary()),
@@ -1982,6 +2022,11 @@ fn egui_key_to_win32_vk(key: Key) -> Option<(u32, &'static str)> {
         _ => return None,
     };
     Some(pair)
+}
+
+fn touch_lru(order: &mut VecDeque<i64>, id: i64) {
+    order.retain(|x| *x != id);
+    order.push_back(id);
 }
 
 fn settings_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {

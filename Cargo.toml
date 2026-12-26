@@ -1,6 +1,6 @@
 [package]
 name = "klipvoy"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2021"
 description = "Klipvoy — Fast, offline, privacy-first clipboard & screenshot memory for Windows, written in pure native Rust."
 license = "MIT"
@@ -10,6 +10,8 @@ eframe = "0.31"
 egui = "0.31"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "webp"] }
 rqrr = "0.8"
+aes-gcm = "0.10"
+getrandom = "0.2"
 rusqlite = { version = "0.32", features = ["bundled"] }
 sha2 = "0.10"
 hex = "0.4"
@@ -34,12 +36,16 @@ windows = { version = "0.58", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
+    "Win32_Security_Cryptography",
     "Graphics_Imaging",
     "Media_Ocr",
     "Storage_Streams",
     "Foundation_Collections",
     "Globalization",
 ] }
+
+[build-dependencies]
+winresource = "0.1"
 
 [profile.release]
 opt-level = "z"

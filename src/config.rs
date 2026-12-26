@@ -263,6 +263,7 @@ pub fn set_launch_at_startup(_enabled: bool) -> Result<(), String> {
 pub struct AppPaths {
     pub data_dir: PathBuf,
     pub db_path: PathBuf,
+    pub key_path: PathBuf,
     pub images_dir: PathBuf,
     pub config_path: PathBuf,
 }
@@ -274,6 +275,7 @@ impl AppPaths {
         let data_dir = proj.data_local_dir().to_path_buf();
         let images_dir = data_dir.join("images");
         let db_path = data_dir.join("klipvoy.db");
+        let key_path = data_dir.join("vault.key");
         let config_path = data_dir.join("config.json");
 
         fs::create_dir_all(&images_dir)
@@ -282,6 +284,7 @@ impl AppPaths {
         Ok(Self {
             data_dir,
             db_path,
+            key_path,
             images_dir,
             config_path,
         })

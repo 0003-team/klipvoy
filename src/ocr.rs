@@ -1,19 +1,17 @@
-//! Offline OCR (`Windows.Media.Ocr`) + offline QR code decoding (`rqrr`) on captured screenshots.
-//! Zero cloud calls, zero model downloads.
+//! Offline OCR (`Windows.Media.Ocr`) + offline QR code decoding (`rqrr`) directly on
+//! decrypted in-memory PNG bytes (no temporary plaintext image written to disk).
 
-use std::path::Path;
-
-/// Extract both QR payloads (if any) and OCR text from a screenshot image file.
-pub fn recognize_image_file(path: &Path) -> Result<String, String> {
+/// Extract both QR payloads (if any) and OCR text from in-memory PNG bytes.
+pub fn recognize_image_bytes(bytes: &[u8]) -> Result<String, String> {
     let mut sections: Vec<String> = Vec::new();
 
-    if let Some(qr_items) = decode_qr_codes(path) {
+    if let Some(qr_items) = decode_qr_codes(bytes) {
         for payload in qr_items {
             sections.push(format!("[QR] {payload}"));
         }
     }
 
-    if let Ok(ocr_text) = recognize_windows_ocr(path) {
+    if let Ok(ocr_text) = recognize_windows_ocr(bytes) {
         if !ocr_text.is_empty() {
             sections.push(ocr_text);
         }
@@ -23,8 +21,8 @@ pub fn recognize_image_file(path: &Path) -> Result<String, String> {
 }
 
 /// Pure-Rust offline QR code decoder (zero network, zero native C dependencies).
-fn decode_qr_codes(path: &Path) -> Option<Vec<String>> {
-    let img = image::open(path).ok()?.to_luma8();
+fn decode_qr_codes(bytes: &[u8]) -> Option<Vec<String>> {
+    let img = image::load_from_memory(bytes).ok()?.to_luma8();
     let mut prepared = rqrr::PreparedImage::prepare(img);
     let grids = prepared.detect_grids();
     if grids.is_empty() {
@@ -49,13 +47,12 @@ fn decode_qr_codes(path: &Path) -> Option<Vec<String>> {
 }
 
 #[cfg(windows)]
-fn recognize_windows_ocr(path: &Path) -> Result<String, String> {
+fn recognize_windows_ocr(bytes: &[u8]) -> Result<String, String> {
     use windows::core::HSTRING;
     use windows::Graphics::Imaging::BitmapDecoder;
     use windows::Media::Ocr::OcrEngine;
     use windows::Storage::Streams::{DataWriter, InMemoryRandomAccessStream};
 
-    let bytes = std::fs::read(path).map_err(|e| format!("OCR failed reading image: {e}"))?;
     if bytes.is_empty() {
         return Ok(String::new());
     }
@@ -65,7 +62,7 @@ fn recognize_windows_ocr(path: &Path) -> Result<String, String> {
     let writer = DataWriter::CreateDataWriter(&stream)
         .map_err(|e| format!("OCR DataWriter failed: {e}"))?;
     writer
-        .WriteBytes(&bytes)
+        .WriteBytes(bytes)
         .map_err(|e| format!("OCR write bytes failed: {e}"))?;
     writer
         .StoreAsync()
@@ -105,6 +102,6 @@ fn recognize_windows_ocr(path: &Path) -> Result<String, String> {
 }
 
 #[cfg(not(windows))]
-fn recognize_windows_ocr(_path: &Path) -> Result<String, String> {
+fn recognize_windows_ocr(_bytes: &[u8]) -> Result<String, String> {
     Ok(String::new())
 }
