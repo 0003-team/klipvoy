@@ -96,11 +96,13 @@ pub struct AmberClipApp {
 
     hwnd_raw: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
+    hide_pending: Arc<AtomicBool>,
     focus_search_pending: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
     previous_hwnd: Arc<AtomicIsize>,
     was_focused: bool,
     shown_at: Arc<Mutex<Instant>>,
+    last_theme_check: Option<Instant>,
     status_msg: Option<(String, Instant)>,
 }
 
@@ -132,6 +134,7 @@ impl AmberClipApp {
         let focus_search_pending = Arc::new(AtomicBool::new(true));
         let refresh_pending = Arc::new(AtomicBool::new(false));
         let previous_hwnd = Arc::new(AtomicIsize::new(0));
+        let hide_pending = Arc::new(AtomicBool::new(false));
         let shown_at = Arc::new(Mutex::new(Instant::now()));
 
         // Dedicated background controller thread: calls Win32 ShowWindow/SetForegroundWindow
@@ -139,6 +142,7 @@ impl AmberClipApp {
         let tray_icon_rx = TrayIconEvent::receiver().clone();
         let ctrl_hwnd = Arc::clone(&hwnd_raw);
         let ctrl_visible = Arc::clone(&visible);
+        let ctrl_hide_pending = Arc::clone(&hide_pending);
         let ctrl_focus = Arc::clone(&focus_search_pending);
         let ctrl_refresh = Arc::clone(&refresh_pending);
         let ctrl_prev = Arc::clone(&previous_hwnd);
@@ -154,8 +158,8 @@ impl AmberClipApp {
             let toggle = |hwnd_val: isize, force_show: bool| {
                 let is_vis = ctrl_visible.load(Ordering::SeqCst);
                 if is_vis && !force_show {
-                    ctrl_visible.store(false, Ordering::SeqCst);
-                    native_hide_window(hwnd_val);
+                    ctrl_hide_pending.store(true, Ordering::SeqCst);
+                    ctrl_ctx.request_repaint();
                 } else {
                     if !is_vis {
                         let prev = capture_foreground_hwnd();
@@ -257,11 +261,13 @@ impl AmberClipApp {
             storage_bytes: 0,
             hwnd_raw,
             visible,
+            hide_pending,
             focus_search_pending,
             refresh_pending,
             previous_hwnd,
             was_focused: false,
             shown_at,
+            last_theme_check: None,
             status_msg: hotkey_warning.map(|m| (m, Instant::now())),
         };
         app.refresh_entries();
@@ -283,9 +289,10 @@ impl AmberClipApp {
         self.last_filter = self.filter;
     }
 
-    fn hide_popup(&mut self, _ctx: &egui::Context) {
+    fn hide_popup(&mut self, ctx: &egui::Context) {
         self.visible.store(false, Ordering::SeqCst);
-        native_hide_window(self.hwnd_raw.load(Ordering::SeqCst));
+        // Tell winit directly so it enters idle wait (0% CPU) instead of spinning on a hidden HWND.
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
     }
 
     fn copy_only_selected(&mut self) {
@@ -380,14 +387,13 @@ impl AmberClipApp {
         self.status_msg = Some((msg.into(), Instant::now()));
     }
 
-    fn poll_background_events(&mut self, ctx: &egui::Context) {
+    fn poll_background_events(&mut self, _ctx: &egui::Context) {
         let mut dirty = self.refresh_pending.swap(false, Ordering::SeqCst);
         while self.db_dirty_rx.try_recv().is_ok() {
             dirty = true;
         }
-        if dirty {
+        if dirty && self.visible.load(Ordering::SeqCst) {
             self.refresh_entries();
-            ctx.request_repaint();
         }
     }
 
@@ -1322,7 +1328,7 @@ impl AmberClipApp {
                             if ui.add_sized([0.0, 26.0], btn).clicked() && !active {
                                 self.config.theme = mode;
                                 self.paths.save_config(&self.config);
-                                self.apply_theme(ui.ctx());
+                                self.apply_theme(ui.ctx(), true);
                                 self.set_status(format!("Theme set to {label}"));
                             }
                         }
@@ -1682,9 +1688,21 @@ impl AmberClipApp {
                 });
             });
     }
-    fn apply_theme(&self, ctx: &egui::Context) {
+    fn apply_theme(&mut self, ctx: &egui::Context, force: bool) {
         let dark = match self.config.theme {
-            ThemeMode::System => windows_prefers_dark_mode(),
+            ThemeMode::System => {
+                // Never spawn reg.exe on every frame — throttle to at most once every 5s.
+                let should_check = force
+                    || self
+                        .last_theme_check
+                        .map(|t| t.elapsed() >= Duration::from_secs(5))
+                        .unwrap_or(true);
+                if !should_check {
+                    return;
+                }
+                self.last_theme_check = Some(Instant::now());
+                windows_prefers_dark_mode()
+            }
             ThemeMode::Dark => true,
             ThemeMode::Light => false,
         };
@@ -1710,8 +1728,14 @@ impl eframe::App for AmberClipApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.apply_theme(ctx);
+        self.apply_theme(ctx, false);
         self.poll_background_events(ctx);
+
+        if self.hide_pending.swap(false, Ordering::SeqCst) {
+            self.was_focused = false;
+            self.hide_popup(ctx);
+            return;
+        }
 
         if !self.visible.load(Ordering::SeqCst) {
             self.was_focused = false;
@@ -2098,6 +2122,7 @@ fn native_show_and_focus_window(hwnd_raw: isize) {
 #[cfg(not(windows))]
 fn native_show_and_focus_window(_hwnd_raw: isize) {}
 
+#[allow(dead_code)]
 #[cfg(windows)]
 fn native_hide_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
