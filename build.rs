@@ -11,7 +11,7 @@ fn main() {
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
 
         if target_env == "msvc" {
-            // Official GitHub Actions (windows-latest MSVC) icon & metadata embedding
+            // Embed icon & metadata on GitHub Actions (windows-latest MSVC) builds
             let mut res = winresource::WindowsResource::new();
             res.set_icon("assets/klipvoy.ico");
             res.set("ProductName", "Klipvoy");
@@ -20,8 +20,7 @@ fn main() {
                 println!("cargo:warning=winresource failed ({e}); exe icon skipped");
             }
         } else if target_env == "gnu" {
-            // Local GNU/MinGW builds: run inside `assets/` with relative paths to avoid
-            // apostrophes in paths like `project's` breaking windres.
+            // Local GNU/MinGW builds: run inside `assets/` with relative paths
             let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR not set"));
             let out_obj = out_dir.join("klipvoy_icon.o");
             let windres = if PathBuf::from(r"C:\mingw64\bin\windres.exe").exists() {

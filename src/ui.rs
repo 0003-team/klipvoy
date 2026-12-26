@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -15,7 +15,8 @@ use tray_icon::menu::MenuEvent;
 use tray_icon::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent};
 
 use crate::clipboard::{
-    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_bytes, write_text,
+    capture_foreground_hwnd, restore_foreground_hwnd, send_ctrl_v, write_image_from_path,
+    write_text,
 };
 use crate::config::{
     is_launch_at_startup_enabled, set_launch_at_startup, windows_prefers_dark_mode, AppConfig,
@@ -62,9 +63,6 @@ pub struct TrayMenuIds {
     pub quit_id: String,
 }
 
-const MAX_THUMBS: usize = 24;
-const MAX_PREVIEWS: usize = 4;
-
 pub struct AmberClipApp {
     storage: Arc<Mutex<Storage>>,
     paths: AppPaths,
@@ -88,9 +86,7 @@ pub struct AmberClipApp {
     selected_idx: usize,
     total_count: usize,
     thumbs: HashMap<i64, TextureHandle>,
-    thumb_order: VecDeque<i64>,
     previews: HashMap<i64, (TextureHandle, Vec2)>,
-    preview_order: VecDeque<i64>,
     logo_tex: Option<TextureHandle>,
     show_settings: bool,
     recording_hotkey: bool,
@@ -98,13 +94,13 @@ pub struct AmberClipApp {
     new_excluded_app: String,
     storage_bytes: u64,
 
+    #[allow(dead_code)]
     hwnd_raw: Arc<AtomicIsize>,
     visible: Arc<AtomicBool>,
     hide_pending: Arc<AtomicBool>,
     focus_search_pending: Arc<AtomicBool>,
     refresh_pending: Arc<AtomicBool>,
     previous_hwnd: Arc<AtomicIsize>,
-    saved_pos: Arc<Mutex<Option<(i32, i32)>>>,
     was_focused: bool,
     shown_at: Arc<Mutex<Instant>>,
     last_theme_check: Option<Instant>,
@@ -140,7 +136,6 @@ impl AmberClipApp {
         let refresh_pending = Arc::new(AtomicBool::new(false));
         let previous_hwnd = Arc::new(AtomicIsize::new(0));
         let hide_pending = Arc::new(AtomicBool::new(false));
-        let saved_pos = Arc::new(Mutex::new(None));
         let shown_at = Arc::new(Mutex::new(Instant::now()));
 
         // Dedicated background controller thread: calls Win32 ShowWindow/SetForegroundWindow
@@ -149,7 +144,6 @@ impl AmberClipApp {
         let ctrl_hwnd = Arc::clone(&hwnd_raw);
         let ctrl_visible = Arc::clone(&visible);
         let ctrl_hide_pending = Arc::clone(&hide_pending);
-        let ctrl_saved_pos = Arc::clone(&saved_pos);
         let ctrl_focus = Arc::clone(&focus_search_pending);
         let ctrl_refresh = Arc::clone(&refresh_pending);
         let ctrl_prev = Arc::clone(&previous_hwnd);
@@ -180,9 +174,7 @@ impl AmberClipApp {
                     if let Ok(mut t) = ctrl_shown_at.lock() {
                         *t = Instant::now();
                     }
-                    // Show & focus via Win32 (works even when winit's update() is suspended)
-                    let pos = ctrl_saved_pos.lock().ok().and_then(|g| *g);
-                    native_show_and_focus_window(hwnd_val, pos);
+                    native_show_and_focus_window(hwnd_val);
                     ctrl_ctx.request_repaint();
                 }
             };
@@ -261,9 +253,7 @@ impl AmberClipApp {
             selected_idx: 0,
             total_count: 0,
             thumbs: HashMap::new(),
-            thumb_order: VecDeque::new(),
             previews: HashMap::new(),
-            preview_order: VecDeque::new(),
             logo_tex,
             show_settings: false,
             recording_hotkey: false,
@@ -276,7 +266,6 @@ impl AmberClipApp {
             focus_search_pending,
             refresh_pending,
             previous_hwnd,
-            saved_pos,
             was_focused: false,
             shown_at,
             last_theme_check: None,
@@ -301,29 +290,10 @@ impl AmberClipApp {
         self.last_filter = self.filter;
     }
 
-    fn hide_popup(&mut self, ctx: &egui::Context, restore_focus: bool) {
+    fn hide_popup(&mut self, ctx: &egui::Context) {
         self.visible.store(false, Ordering::SeqCst);
-        let hwnd_val = self.hwnd_raw.load(Ordering::SeqCst);
-        let prev = self.previous_hwnd.load(Ordering::SeqCst);
-        // Save current on-screen position before moving the hidden HWND off-screen
-        if let Some(pos) = native_get_window_pos(hwnd_val) {
-            if pos.0 > -10000 && pos.1 > -10000 {
-                if let Ok(mut g) = self.saved_pos.lock() {
-                    *g = Some(pos);
-                }
-            }
-        }
-        // Release capture, drop topmost, mark WS_EX_TRANSPARENT, move off-screen, and hide
-        // so Windows can NEVER route WM_MOUSEWHEEL to a hidden Klipvoy ghost surface.
-        native_cleanup_on_hide(hwnd_val);
         // Tell winit directly so it enters idle wait (0% CPU) instead of spinning on a hidden HWND.
-        ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
-            egui::WindowLevel::Normal,
-        ));
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-        if restore_focus && prev != 0 && prev != hwnd_val {
-            restore_foreground_hwnd(prev);
-        }
     }
 
     fn copy_only_selected(&mut self) {
@@ -347,7 +317,7 @@ impl AmberClipApp {
         }
 
         let target_hwnd = self.previous_hwnd.load(Ordering::SeqCst);
-        self.hide_popup(ctx, false);
+        self.hide_popup(ctx);
         thread::spawn(move || {
             thread::sleep(Duration::from_millis(60));
             restore_foreground_hwnd(target_hwnd);
@@ -367,13 +337,7 @@ impl AmberClipApp {
             }
             ClipKind::Image => {
                 if let Some(path) = entry.image_path.as_deref() {
-                    let bytes = self
-                        .storage
-                        .lock()
-                        .ok()
-                        .and_then(|s| s.read_image_bytes(path).ok())
-                        .ok_or_else(|| "Failed to decrypt screenshot".to_string())?;
-                    write_image_bytes(&bytes, &self.ignore_next_clipboard)
+                    write_image_from_path(path, &self.ignore_next_clipboard)
                 } else {
                     Ok(())
                 }
@@ -401,9 +365,7 @@ impl AmberClipApp {
             return;
         };
         self.thumbs.remove(&id);
-        self.thumb_order.retain(|x| *x != id);
         self.previews.remove(&id);
-        self.preview_order.retain(|x| *x != id);
         if let Ok(store) = self.storage.lock() {
             let _ = store.delete(id);
         }
@@ -414,9 +376,7 @@ impl AmberClipApp {
     #[allow(dead_code)]
     fn clear_unpinned(&mut self) {
         self.thumbs.clear();
-        self.thumb_order.clear();
         self.previews.clear();
-        self.preview_order.clear();
         if let Ok(store) = self.storage.lock() {
             let _ = store.clear_unpinned();
         }
@@ -443,17 +403,11 @@ impl AmberClipApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
     ) -> Option<TextureHandle> {
-        if let Some(handle) = self.thumbs.get(&entry.id).cloned() {
-            touch_lru(&mut self.thumb_order, entry.id);
-            return Some(handle);
+        if let Some(handle) = self.thumbs.get(&entry.id) {
+            return Some(handle.clone());
         }
         let path: &Path = entry.image_path.as_deref()?;
-        let bytes = self
-            .storage
-            .lock()
-            .ok()
-            .and_then(|s| s.read_image_bytes(path).ok())?;
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = image::open(path).ok()?;
         let thumb = img.thumbnail(88, 60).to_rgba8();
         let (w, h) = thumb.dimensions();
         let color_img =
@@ -464,12 +418,6 @@ impl AmberClipApp {
             TextureOptions::LINEAR,
         );
         self.thumbs.insert(entry.id, handle.clone());
-        touch_lru(&mut self.thumb_order, entry.id);
-        while self.thumb_order.len() > MAX_THUMBS {
-            if let Some(old_id) = self.thumb_order.pop_front() {
-                self.thumbs.remove(&old_id);
-            }
-        }
         Some(handle)
     }
 
@@ -478,17 +426,11 @@ impl AmberClipApp {
         ctx: &egui::Context,
         entry: &ClipEntry,
     ) -> Option<(TextureHandle, Vec2)> {
-        if let Some(cached) = self.previews.get(&entry.id).cloned() {
-            touch_lru(&mut self.preview_order, entry.id);
-            return Some(cached);
+        if let Some(cached) = self.previews.get(&entry.id) {
+            return Some(cached.clone());
         }
         let path: &Path = entry.image_path.as_deref()?;
-        let bytes = self
-            .storage
-            .lock()
-            .ok()
-            .and_then(|s| s.read_image_bytes(path).ok())?;
-        let img = image::load_from_memory(&bytes).ok()?;
+        let img = image::open(path).ok()?;
         let scaled = img.thumbnail(720, 480).to_rgba8();
         let (w, h) = scaled.dimensions();
         let color_img =
@@ -500,12 +442,6 @@ impl AmberClipApp {
         );
         let size = Vec2::new(w as f32, h as f32);
         self.previews.insert(entry.id, (handle.clone(), size));
-        touch_lru(&mut self.preview_order, entry.id);
-        while self.preview_order.len() > MAX_PREVIEWS {
-            if let Some(old_id) = self.preview_order.pop_front() {
-                self.previews.remove(&old_id);
-            }
-        }
         Some((handle, size))
     }
 
@@ -566,19 +502,34 @@ impl AmberClipApp {
                     }
 
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // Close button
+                        // Close button (larger, subtle red tint & border for clarity)
+                        let close_fg = if is_dark() {
+                            Color32::from_rgb(248, 113, 113)
+                        } else {
+                            Color32::from_rgb(220, 38, 38)
+                        };
+                        let close_bg = if is_dark() {
+                            Color32::from_rgb(48, 22, 26)
+                        } else {
+                            Color32::from_rgb(254, 238, 238)
+                        };
+                        let close_border = if is_dark() {
+                            Color32::from_rgb(138, 48, 56)
+                        } else {
+                            Color32::from_rgb(242, 162, 162)
+                        };
                         let close_btn = egui::Button::new(
-                            RichText::new("×").size(16.0).color(text_muted()),
+                            RichText::new("×").size(18.0).strong().color(close_fg),
                         )
-                        .fill(Color32::TRANSPARENT)
-                        .stroke(Stroke::NONE)
-                        .corner_radius(CornerRadius::same(6));
+                        .fill(close_bg)
+                        .stroke(Stroke::new(1.0_f32, close_border))
+                        .corner_radius(CornerRadius::same(7));
                         if ui
-                            .add_sized([28.0, 26.0], close_btn)
+                            .add_sized([34.0, 28.0], close_btn)
                             .on_hover_text("Hide to tray (Esc)")
                             .clicked()
                         {
-                            self.hide_popup(ctx, true);
+                            self.hide_popup(ctx);
                         }
 
                         ui.add_space(4.0);
@@ -1690,7 +1641,7 @@ impl AmberClipApp {
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new(
-                                "Klipvoy v1.0.0 makes zero network calls. Checking for updates only opens GitHub in your browser.",
+                                "Klipvoy v0.1.0 makes zero network calls. Checking for updates only opens GitHub in your browser.",
                             )
                             .size(11.5)
                             .color(text_secondary()),
@@ -1798,7 +1749,7 @@ impl eframe::App for AmberClipApp {
 
         if self.hide_pending.swap(false, Ordering::SeqCst) {
             self.was_focused = false;
-            self.hide_popup(ctx, true);
+            self.hide_popup(ctx);
             return;
         }
 
@@ -1821,7 +1772,7 @@ impl eframe::App for AmberClipApp {
             && elapsed_since_show > Duration::from_millis(250)
         {
             self.was_focused = false;
-            self.hide_popup(ctx, false);
+            self.hide_popup(ctx);
             return;
         }
         self.was_focused = is_focused;
@@ -1855,7 +1806,7 @@ impl eframe::App for AmberClipApp {
         }
 
         if should_hide {
-            self.hide_popup(ctx, true);
+            self.hide_popup(ctx);
             return;
         }
         if should_pin {
@@ -2024,11 +1975,6 @@ fn egui_key_to_win32_vk(key: Key) -> Option<(u32, &'static str)> {
     Some(pair)
 }
 
-fn touch_lru(order: &mut VecDeque<i64>, id: i64) {
-    order.retain(|x| *x != id);
-    order.push_back(id);
-}
-
 fn settings_card(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
         .fill(bg_card())
@@ -2171,117 +2117,26 @@ fn extract_win32_hwnd(_cc: &eframe::CreationContext<'_>) -> isize {
 }
 
 #[cfg(windows)]
-fn native_get_window_pos(hwnd_raw: isize) -> Option<(i32, i32)> {
-    if hwnd_raw == 0 {
-        return None;
-    }
-    unsafe {
-        use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-        let hwnd = HWND(hwnd_raw as *mut _);
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_ok() {
-            Some((rect.left, rect.top))
-        } else {
-            None
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn native_get_window_pos(_hwnd_raw: isize) -> Option<(i32, i32)> {
-    None
-}
-
-#[cfg(windows)]
-fn native_show_and_focus_window(hwnd_raw: isize, saved_pos: Option<(i32, i32)>) {
+fn native_show_and_focus_window(hwnd_raw: isize) {
     if hwnd_raw == 0 {
         return;
     }
     unsafe {
         use windows::Win32::Foundation::HWND;
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetForegroundWindow, SetWindowLongW, SetWindowPos, ShowWindow,
-            GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-            SW_RESTORE, SW_SHOW, WS_EX_TRANSPARENT,
+            SetForegroundWindow, SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_RESTORE, SW_SHOW,
         };
         let hwnd = HWND(hwnd_raw as *mut _);
-        // Remove click-through flag added when hiding
-        let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        if (ex & WS_EX_TRANSPARENT.0 as i32) != 0 {
-            SetWindowLongW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_TRANSPARENT.0 as i32));
-        }
         let _ = ShowWindow(hwnd, SW_RESTORE);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        if let Some((x, y)) = saved_pos {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                x,
-                y,
-                0,
-                0,
-                SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            );
-        } else {
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW | SWP_FRAMECHANGED,
-            );
-        }
+        let _ = SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
         let _ = SetForegroundWindow(hwnd);
     }
 }
 
 #[cfg(not(windows))]
-fn native_show_and_focus_window(_hwnd_raw: isize, _saved_pos: Option<(i32, i32)>) {}
-
-#[cfg(windows)]
-fn native_cleanup_on_hide(hwnd_raw: isize) {
-    unsafe {
-        use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::Input::KeyboardAndMouse::ReleaseCapture;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowLongW, SetWindowLongW, SetWindowPos, ShowWindow, GWL_EXSTYLE, HWND_BOTTOM,
-            HWND_NOTOPMOST, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOSIZE, SW_HIDE,
-            WS_EX_TRANSPARENT,
-        };
-        let _ = ReleaseCapture();
-        if hwnd_raw != 0 {
-            let hwnd = HWND(hwnd_raw as *mut _);
-            // Make window completely transparent to hit-testing / mouse wheel while hidden
-            let ex = GetWindowLongW(hwnd, GWL_EXSTYLE);
-            SetWindowLongW(hwnd, GWL_EXSTYLE, ex | (WS_EX_TRANSPARENT.0 as i32));
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_NOTOPMOST,
-                -32000,
-                -32000,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-            );
-            let _ = SetWindowPos(
-                hwnd,
-                HWND_BOTTOM,
-                -32000,
-                -32000,
-                0,
-                0,
-                SWP_NOSIZE | SWP_NOACTIVATE,
-            );
-            let _ = ShowWindow(hwnd, SW_HIDE);
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn native_cleanup_on_hide(_hwnd_raw: isize) {}
+fn native_show_and_focus_window(_hwnd_raw: isize) {}
 
 #[allow(dead_code)]
 #[cfg(windows)]

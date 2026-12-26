@@ -10,14 +10,15 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/release-v1.0.0-6366F1?style=flat-square" alt="v1.0.0" />
+  <img src="https://img.shields.io/badge/status-beta%20(v0.1.0--beta.1)-6366F1?style=flat-square" alt="Beta" />
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%2F%2011-0ea5e9?style=flat-square" alt="Windows" />
-  <img src="https://img.shields.io/badge/encryption-AES--256--GCM%20%2B%20DPAPI-10b981?style=flat-square" alt="Encrypted" />
   <img src="https://img.shields.io/badge/network-0%20requests%20(offline)-10b981?style=flat-square" alt="Offline" />
   <img src="https://img.shields.io/badge/license-MIT-64748b?style=flat-square" alt="MIT License" />
 </p>
 
 ---
+
+> **Beta Notice (`v0.1.0-beta.1`):** Klipvoy is under active early development. Core features work locally on Windows, while **encryption at rest (AES-256-GCM + Windows DPAPI)**, automatic binary icon embedding on MSVC builds, and richer BiDi/RTL shaping are planned for upcoming releases. Please treat it as a beta and avoid storing secrets inside it (known password managers are already excluded by default).
 
 ## Screenshots
 
@@ -27,16 +28,15 @@
 
 ## Why Klipvoy?
 
-- **Encrypted at Rest (`AES-256-GCM` + Windows DPAPI):** A random 256-bit master key is protected with Windows DPAPI (`vault.key`, bound to your Windows user account). Copied text, OCR/QR results, and screenshots (`images/*.enc`) are encrypted on disk, with no plaintext FTS table left behind.
 - **100% Offline & Zero Telemetry:** No cloud sync, no background update pings, no analytics. Everything stays strictly on your PC inside `%LOCALAPPDATA%\Klipvoy\`.
-- **Search Text & Screenshots Instantly:** Fast in-memory search across decrypted copied text and offline OCR / QR payloads extracted from screenshots (`Windows.Media.Ocr` + `rqrr`).
-- **One-Click `Copy OCR Text` & Offline QR Code Decoder:** Pull plain text or decoded QR payloads directly out of any captured screenshot from the live preview pane.
+- **Search Text & Screenshots Instantly:** Local SQLite **FTS5** indexing across copied text and offline OCR extracted from screenshots via Windows' built-in `Windows.Media.Ocr` API (no model downloads).
+- **One-Click `Copy OCR Text` & Offline QR Code Decoder:** Pull plain text or decoded QR payloads directly out of any captured screenshot from the live preview pane (powered locally by `Windows.Media.Ocr` and `rqrr`).
 - **Privacy-First by Default:** Respects Windows clipboard privacy hints (`Clipboard Viewer Ignore`, `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInHistory == 0`) and ignores known password managers (KeePass, KeePassXC, Bitwarden, 1Password, Dashlane, LastPass, Enpass, NordPass, ProtonPass, RoboForm). You can also add/remove custom `.exe` exclusions right in Settings.
 - **Customizable Global Hotkey (including optional `Win+V`):** Pick from `Alt+V`, `Alt+\``, `Ctrl+Shift+V`, `Ctrl+Alt+V`, opt-in `Win+V` override, or record your own custom shortcut live without restarting.
 - **Adaptive Dark / Light Theme:** Automatically follows Windows' Dark/Light mode (`AppsUseLightTheme`), with manual `System / Dark / Light` override in Settings.
 - **Smart Content Recognition:** Color-coded badges for `IMG`, `URL`, `CMD` (monospace preview), `HEX` (with live color swatch!), and `TXT`.
 - **Time-Based Retention & Cleanup:** Auto-expire unpinned items older than `7 / 30 / 90 days` (or keep forever), plus quick clear for the last `1 hour`, `24 hours`, `7 days`, or `All unpinned`. Pinned items are always preserved.
-- **Pure Native Rust:** Single compact executable (~6.3 MB), `0%` idle CPU when hidden in the System Tray, bounded LRU image texture caches, and zero browser runtime overhead.
+- **Pure Native Rust:** Single compact executable (~6 MB) with zero browser runtime overhead.
 
 ## Keyboard Shortcuts
 
@@ -76,12 +76,11 @@ Output executable: `target\release\klipvoy.exe`
 
 ## Roadmap
 
-- [x] **Encryption at rest** (`AES-256-GCM` with key protected by Windows DPAPI)
-- [x] **Portable MSVC `.ico` resource embedding** (via `winresource` in `build.rs` for GitHub Actions builds)
-- [x] **Bounded LRU texture cache** for flat memory usage across large screenshot histories
+- [ ] **Encryption at rest** (`AES-256-GCM` with key protected by Windows DPAPI)
 - [ ] **Secret Guard** (detect accidentally copied API keys/JWTs from terminals or browsers with 1-click mask/delete)
-- [ ] **1D Barcode support** (`EAN-13`, `Code128` alongside QR codes)
+- [ ] **Portable MSVC `.ico` resource embedding** (via `winresource` in `build.rs` for GitHub Actions builds)
 - [ ] **Full HarfBuzz/BiDi shaping** for complex multi-line RTL (Persian/Arabic) text
+- [ ] **Real benchmarks & demo GIF** comparing cold open latency and RAM footprint against Windows `Win+V` and WebView-based clipboard managers
 
 ## License
 

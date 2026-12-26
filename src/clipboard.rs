@@ -152,9 +152,9 @@ pub fn write_text(text: &str, ignore_next: &AtomicBool) -> Result<(), String> {
         })
 }
 
-/// Write decrypted PNG bytes back to the clipboard as an RGBA bitmap without self-capturing.
-pub fn write_image_bytes(bytes: &[u8], ignore_next: &AtomicBool) -> Result<(), String> {
-    let img = image::load_from_memory(bytes)
+/// Write a PNG file back to the clipboard as an RGBA bitmap without self-capturing.
+pub fn write_image_from_path(path: &std::path::Path, ignore_next: &AtomicBool) -> Result<(), String> {
+    let img = image::open(path)
         .map_err(|e| format!("Failed to decode image for clipboard: {e}"))?
         .to_rgba8();
     let (width, height) = img.dimensions();

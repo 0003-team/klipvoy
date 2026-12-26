@@ -2,7 +2,6 @@
 
 mod clipboard;
 mod config;
-mod crypto;
 mod hotkey;
 mod models;
 mod ocr;
@@ -28,18 +27,11 @@ use crate::ui::{AmberClipApp, TrayMenuIds};
 fn main() -> eframe::Result<()> {
     env_logger::init();
 
-    let paths = AppPaths::init().expect("Failed to initialize Klipvoy data directory");
+    let paths = AppPaths::init().expect("Failed to initialize AmberClip data directory");
     let config = paths.load_config();
-    let vault = crypto::Vault::load_or_create(&paths.key_path)
-        .expect("Failed to initialize local DPAPI + AES-256-GCM vault");
     let storage = Arc::new(Mutex::new(
-        Storage::open(
-            &paths.db_path,
-            paths.images_dir.clone(),
-            config.max_items,
-            vault,
-        )
-        .expect("Failed to open Klipvoy SQLite database"),
+        Storage::open(&paths.db_path, paths.images_dir.clone(), config.max_items)
+            .expect("Failed to open AmberClip SQLite database"),
     ));
 
     // Apply time-based retention on startup (always preserves Pinned items)
@@ -110,20 +102,13 @@ fn main() -> eframe::Result<()> {
         });
     }
 
-    // Background offline OCR + QR worker (runs on decrypted in-memory bytes)
+    // Background offline OCR worker (Windows.Media.Ocr)
     {
         let storage_ocr = Arc::clone(&storage);
         let dirty_tx = db_dirty_tx.clone();
         thread::spawn(move || {
             while let Ok((id, path)) = ocr_rx.recv() {
-                let decrypted = storage_ocr
-                    .lock()
-                    .ok()
-                    .and_then(|s| s.read_image_bytes(&path).ok());
-                let Some(bytes) = decrypted else {
-                    continue;
-                };
-                if let Ok(text) = ocr::recognize_image_bytes(&bytes) {
+                if let Ok(text) = ocr::recognize_image_file(&path) {
                     if !text.is_empty() {
                         if let Ok(store) = storage_ocr.lock() {
                             if store.update_ocr_text(id, &text).is_ok() {
