@@ -192,9 +192,19 @@ impl Storage {
             .map_err(|e| format!("Failed to look up clip before delete: {e}"))?
             .flatten();
 
-        self.conn
+        if let Err(e) = self
+            .conn
             .execute("DELETE FROM clips WHERE id = ?1", params![id])
-            .map_err(|e| format!("Failed to delete clip: {e}"))?;
+        {
+            if e.to_string().contains("malformed") {
+                self.rebuild_fts()?;
+                self.conn
+                    .execute("DELETE FROM clips WHERE id = ?1", params![id])
+                    .map_err(|e2| format!("Failed to delete clip: {e2}"))?;
+            } else {
+                return Err(format!("Failed to delete clip: {e}"));
+            }
+        }
 
         if let Some(p) = img_path {
             let _ = fs::remove_file(p);
@@ -202,7 +212,14 @@ impl Storage {
         Ok(())
     }
 
-    pub fn clear_unpinned(&self) -> Result<(), String> {
+    pub fn rebuild_fts(&self) -> Result<(), String> {
+        self.conn
+            .execute("INSERT INTO clips_fts(clips_fts) VALUES('rebuild')", [])
+            .map_err(|e| format!("Failed to rebuild FTS5 index: {e}"))?;
+        Ok(())
+    }
+
+    pub fn clear_unpinned(&self) -> Result<usize, String> {
         let mut stmt = self
             .conn
             .prepare("SELECT image_path FROM clips WHERE pinned = 0 AND image_path IS NOT NULL")
@@ -214,14 +231,24 @@ impl Storage {
             .collect();
         drop(stmt);
 
-        self.conn
+        let deleted = match self
+            .conn
             .execute("DELETE FROM clips WHERE pinned = 0", [])
-            .map_err(|e| format!("Failed to clear unpinned clips: {e}"))?;
+        {
+            Ok(n) => n,
+            Err(e) if e.to_string().contains("malformed") => {
+                self.rebuild_fts()?;
+                self.conn
+                    .execute("DELETE FROM clips WHERE pinned = 0", [])
+                    .map_err(|e2| format!("Failed to clear unpinned clips: {e2}"))?
+            }
+            Err(e) => return Err(format!("Failed to clear unpinned clips: {e}")),
+        };
 
         for p in paths {
             let _ = fs::remove_file(p);
         }
-        Ok(())
+        Ok(deleted)
     }
 
     /// Delete unpinned items created at or after `cutoff_ms` (e.g. last 1h / 24h / 7d).
@@ -240,13 +267,22 @@ impl Storage {
             .collect();
         drop(stmt);
 
-        let deleted = self
-            .conn
-            .execute(
-                "DELETE FROM clips WHERE pinned = 0 AND created_at >= ?1",
-                params![cutoff_ms],
-            )
-            .map_err(|e| format!("Failed to clear recent clips: {e}"))?;
+        let deleted = match self.conn.execute(
+            "DELETE FROM clips WHERE pinned = 0 AND created_at >= ?1",
+            params![cutoff_ms],
+        ) {
+            Ok(n) => n,
+            Err(e) if e.to_string().contains("malformed") => {
+                self.rebuild_fts()?;
+                self.conn
+                    .execute(
+                        "DELETE FROM clips WHERE pinned = 0 AND created_at >= ?1",
+                        params![cutoff_ms],
+                    )
+                    .map_err(|e2| format!("Failed to clear recent clips: {e2}"))?
+            }
+            Err(e) => return Err(format!("Failed to clear recent clips: {e}")),
+        };
 
         for p in paths {
             let _ = fs::remove_file(p);
@@ -271,13 +307,22 @@ impl Storage {
             .collect();
         drop(stmt);
 
-        let deleted = self
-            .conn
-            .execute(
-                "DELETE FROM clips WHERE pinned = 0 AND created_at < ?1",
-                params![cutoff_ms],
-            )
-            .map_err(|e| format!("Failed to prune expired clips: {e}"))?;
+        let deleted = match self.conn.execute(
+            "DELETE FROM clips WHERE pinned = 0 AND created_at < ?1",
+            params![cutoff_ms],
+        ) {
+            Ok(n) => n,
+            Err(e) if e.to_string().contains("malformed") => {
+                self.rebuild_fts()?;
+                self.conn
+                    .execute(
+                        "DELETE FROM clips WHERE pinned = 0 AND created_at < ?1",
+                        params![cutoff_ms],
+                    )
+                    .map_err(|e2| format!("Failed to prune expired clips: {e2}"))?
+            }
+            Err(e) => return Err(format!("Failed to prune expired clips: {e}")),
+        };
 
         for p in paths {
             let _ = fs::remove_file(p);
